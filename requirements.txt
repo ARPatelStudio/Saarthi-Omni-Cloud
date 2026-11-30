@@ -1,8 +1,20 @@
-fastapi==0.110.0
-uvicorn==0.27.1
-websockets==12.0
-pydantic==2.6.3
-python-dotenv==1.0.1
-groq==0.11.0
-httpx==0.27.2
-asyncpg==0.29.0
+# ==============================================================================
+# ⚡ JARVIS OMNI-CLOUD — UNIVERSAL REQUIREMENTS (Mark 53.2 • 30 Nov 2026)
+# Target Runtime: Python 3.12.8+ / 3.14+ (Async WSS Gateway + Neon asyncpg + Groq)
+# Developed By: AR PATEL STUDIO From India (Amit Patel)
+# ==============================================================================
+
+# --- Core Async ASGI Web Framework, WebSockets & Validation ---
+fastapi>=0.165.0,<1.0.0
+uvicorn[standard]>=0.55.0,<1.0.0
+websockets>=15.0,<18.0
+pydantic>=2.14.4,<3.0.0
+
+# --- Environment Config, AI SDK & HTTP/2 Client ---
+python-dotenv>=1.2.4,<2.0.0
+groq>=1.7.0,<2.0.0
+httpx[http2]>=0.28.1,<1.0.0
+
+# --- Async Neon PostgreSQL Driver & Updated 2026 TLS Root CA Bundle ---
+asyncpg>=0.31.0,<1.0.0
+certifi>=2026.11.20
