@@ -1,5 +1,5 @@
 # ==============================================================================
-# ⚡ JARVIS OMNI-CLOUD MASTER ROUTER — Mark 53.2 (30 Nov 2026)
+# ⚡ JARVIS OMNI-CLOUD MASTER ROUTER — Mark 53.2 (01 Dec 2026)
 # Developed By: AR PATEL STUDIO From India (Amit Patel)
 #
 # 🛡️ ZERO-DELETION PRODUCTION UPGRADE:
@@ -8,10 +8,11 @@
 #    - `brains.memory.memory_brain.memory_brain` (`.connect_to_database()`)
 #    - `GET /` & `/ws/jarvis/{device_id}` endpoints + "AR PATEL STUDIO From India" identity.
 # 2. Replaces deprecated `@app.on_event("startup")` with modern FastAPI `lifespan`
-#    (fault-isolated DB boot + graceful pool shutdown).
+#    (fault-isolated DB boot + verified status log + graceful pool shutdown).
 # 3. Adds Render `HEAD /` & `GET`/`HEAD /health` probes, proxy-aware rate limiter,
-#    spec-compliant CORS, constant-time API key auth, and crash-safe WSS cleanup.
-# 4. Adds additive REST bridges (`/api/devices`, `/api/dispatch`) synced with `gateway_manager`.
+#    spec-compliant CORS, constant-time API key auth, and socket-identity race-safe WSS cleanup.
+# 4. Security & Log Hygiene: Silences `httpx`/`httpcore`/`urllib3` INFO logs and
+#    redacts accidental query keys, Bearer tokens, and Postgres URIs from error logs.
 # ==============================================================================
 
 import os
@@ -35,7 +36,7 @@ from pydantic import BaseModel, Field
 from api.gateway_wss import gateway_manager
 from brains.memory.memory_brain import memory_brain  # 🚀 NAYA IMPORT
 
-# ⚡ AR PATEL STUDIO - LOGGING CONFIGURATION
+# ⚡ AR PATEL STUDIO - LOGGING CONFIGURATION (Zero-Leak Production Hygiene)
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -43,11 +44,16 @@ logging.basicConfig(
 )
 logger = logging.getLogger("JarvisOmniCloud")
 
+# Silence verbose outbound HTTP loggers across all loaded brain modules
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("urllib3").setLevel(logging.WARNING)
+
 load_dotenv()
 
 START_TIME = time.time()
 
-# Multi-Env Master Auth Keys (Matches Render 1, Render 2 & Android seamlessly)
+# Multi-Env Master Auth Keys (Matches Render 1, Render 2, Render 3 & Android seamlessly)
 VALID_AUTH_KEYS: List[str] = [
     k for k in dict.fromkeys((
         (os.getenv("ROUTER_API_KEY") or "").strip(),
@@ -62,6 +68,15 @@ RATE_LIMIT_WINDOW = 60
 RATE_LIMIT_MAX_REQUESTS = 60
 RATE_LIMIT_EXEMPT_PATHS = {"/", "/health"}
 _request_log = defaultdict(deque)
+
+
+def _redact_secrets(text: str) -> str:
+    """Masks accidental query keys, Bearer tokens, or Postgres URI credentials before logging."""
+    cleaned = re.sub(r"([?&](?:key|api_key|token)=)[^&\s'\"]+", r"\1***", str(text or ""), flags=re.IGNORECASE)
+    cleaned = re.sub(r"(Bearer\s+)[A-Za-z0-9._\-]+", r"\1***", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"://([^:/\s]+):([^@/\s]+)@", r"://\1:***@", cleaned)
+    cleaned = re.sub(r"\b(pcsk_[A-Za-z0-9_\-]+)\b", "pcsk_***", cleaned)
+    return cleaned
 
 
 def _verify_token_constant_time(candidate: str) -> bool:
@@ -105,10 +120,18 @@ async def lifespan(_app: FastAPI):
 
     # 🚀 CONNECT TO NEON POSTGRESQL ON BOOT (Fault-isolated so server always binds $PORT)
     try:
-        await _maybe_await(memory_brain.connect_to_database())
-        logger.info("🟢 Neon PostgreSQL Memory Brain Connected!")
+        conn_result = await _maybe_await(memory_brain.connect_to_database())
+        db_ready = bool(
+            conn_result is True
+            or getattr(memory_brain, "pool", None) is not None
+            or getattr(memory_brain, "is_connected", False)
+        )
+        if db_ready:
+            logger.info("🟢 Neon PostgreSQL Memory Brain Connected!")
+        else:
+            logger.warning("⚠️ Neon PostgreSQL not connected at boot — Memory Brain running in fallback mode.")
     except Exception as db_err:
-        logger.error(f"🔴 Neon PostgreSQL Boot Connection Warning: {db_err}")
+        logger.error(f"🔴 Neon PostgreSQL Boot Connection Warning: {_redact_secrets(str(db_err))}")
 
     rate_task = asyncio.create_task(_cleanup_rate_limiter_loop())
     try:
@@ -180,7 +203,7 @@ async def verify_api_key(
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    logger.error(f"💀 Unhandled Omni-Cloud Exception: {exc}")
+    logger.error(f"💀 Unhandled Omni-Cloud Exception: {_redact_secrets(str(exc))}")
     return JSONResponse(status_code=500, content={"error": "Internal server error boss."})
 
 
@@ -286,11 +309,15 @@ async def websocket_endpoint(websocket: WebSocket, device_id: str):
     except WebSocketDisconnect:
         pass
     except Exception as exc:
-        logger.error(f"🔴 WebSocket Error ({clean_device_id}): {exc}")
+        logger.error(f"🔴 WebSocket Error ({clean_device_id}): {_redact_secrets(str(exc))}")
     finally:
         if connected:
             try:
-                await _maybe_await(gateway_manager.disconnect(clean_device_id))
+                sig = inspect.signature(gateway_manager.disconnect)
+                if "websocket" in sig.parameters:
+                    await _maybe_await(gateway_manager.disconnect(clean_device_id, websocket=websocket))
+                else:
+                    await _maybe_await(gateway_manager.disconnect(clean_device_id))
             except Exception:
                 pass
 
