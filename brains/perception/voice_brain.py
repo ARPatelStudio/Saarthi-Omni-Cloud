@@ -1,5 +1,5 @@
 # ==============================================================================
-# 🗣️📞 UNIVERSAL SELF-HEALING ASYNC VOICE & CALL PERCEPTION BRAIN (Mark 53.2 — 30 Nov 2026)
+# 🗣️📞 UNIVERSAL SELF-HEALING ASYNC VOICE & CALL PERCEPTION BRAIN (Mark 53.2 — 01 Dec 2026)
 # Developed By: AR PATEL STUDIO & ARK PATEL STUDIO (Amit Patel — India)
 #
 # 🛡️ ZERO-DELETION PRODUCTION UPGRADE:
@@ -10,7 +10,9 @@
 #    and event-loop blocking sync `Groq()` calls.
 # 3. 5-Provider Ultra-Low-Latency Async Failover (Groq -> Gemini -> DeepSeek -> OpenRouter -> OpenAI)
 #    with live `/models` discovery, Pendulum multi-key rotation, and `:batch` filtering.
-# 4. Real Call-Completion Summary (`call_status == "COMPLETED"`) + Caller Past-Context
+# 4. Security & Log Hygiene: Official `x-goog-api-key` Header Auth for Gemini (zero
+#    URL key exposure), silenced `httpx`/`httpcore` INFO logs, & `_redact_secrets()`.
+# 5. Real Call-Completion Summary (`call_status == "COMPLETED"`) + Caller Past-Context
 #    Recall + Neon DB Persistence (`memory_brain`) + Strict TTS Spoken Text Sanitizer.
 # ==============================================================================
 
@@ -39,8 +41,21 @@ except ImportError:
 # ⚡ AR PATEL STUDIO - VOICE PERCEPTION & CONVERSATION BRAIN
 logger = logging.getLogger("VoiceBrain")
 
+# Defensive logger hygiene in case module is imported standalone
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
 VOICE_LLM_TIMEOUT_SEC = 14.0
 DB_TIMEOUT_SEC = 4.0
+
+
+def _redact_secrets(text: str) -> str:
+    """Masks accidental query keys, Bearer tokens, header keys, or Postgres URIs before logging."""
+    cleaned = re.sub(r"([?&](?:key|api_key|token)=)[^&\s'\"]+", r"\1***", str(text or ""), flags=re.IGNORECASE)
+    cleaned = re.sub(r"(Bearer\s+)[A-Za-z0-9._\-]+", r"\1***", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(x-goog-api-key['\":\s=]+)[A-Za-z0-9._\-]+", r"\1***", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"://([^:/\s]+):([^@/\s]+)@", r"://\1:***@", cleaned)
+    return cleaned
 
 
 class AsyncVoiceLLMRouter:
@@ -98,7 +113,7 @@ class AsyncVoiceLLMRouter:
             "env_keys": ("GEMINI_API_KEYS", "GEMINI_API_KEY", "GOOGLE_API_KEY"),
             "chat_url": "https://generativelanguage.googleapis.com/v1beta/models",
             "discovery_url": "https://generativelanguage.googleapis.com/v1beta/models",
-            "auth_type": "GEMINI_QUERY",
+            "auth_type": "GEMINI_HEADER",
             "default_models": [
                 "gemini-3.8-flash",
                 "gemini-3.6-flash",
@@ -182,6 +197,10 @@ class AsyncVoiceLLMRouter:
             except Exception:
                 self.http_client = httpx.AsyncClient(timeout=httpx.Timeout(VOICE_LLM_TIMEOUT_SEC, connect=6.0))
         return self.http_client
+
+    async def close(self):
+        if self.http_client is not None and not self.http_client.is_closed:
+            await self.http_client.aclose()
 
     def get_usable_keys(self, pid: str) -> List[str]:
         return [k for k in self.api_keys.get(pid, []) if f"{pid}::{k}" not in self.billing_dead_keys]
@@ -323,8 +342,8 @@ class AsyncVoiceLLMRouter:
 
         url = spec["discovery_url"]
         headers: Dict[str, str] = {}
-        if spec["auth_type"] == "GEMINI_QUERY":
-            url = f"{url}?key={key}"
+        if spec["auth_type"] in ("GEMINI_HEADER", "GEMINI_QUERY"):
+            headers["x-goog-api-key"] = key
         elif key:
             headers["Authorization"] = f"Bearer {key}"
 
@@ -333,7 +352,8 @@ class AsyncVoiceLLMRouter:
             if resp.status_code < 200 or resp.status_code >= 300:
                 return 0
             parsed = resp.json()
-        except Exception:
+        except Exception as exc:
+            logger.debug(f"Live voice model sync skipped for {pid}: {_redact_secrets(str(exc))}")
             return 0
 
         discovered: List[str] = []
@@ -455,14 +475,19 @@ class AsyncVoiceLLMRouter:
                                 return txt, pid, model_id
                             break
 
+                        # Official x-goog-api-key Header Auth for Gemini
                         if pid == "GEMINI":
-                            url = f"{spec['chat_url']}/{model_id}:generateContent?key={key}"
+                            url = f"{spec['chat_url']}/{model_id}:generateContent"
+                            headers = {
+                                "x-goog-api-key": key,
+                                "Content-Type": "application/json",
+                            }
                             payload = {
                                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
                                 "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
                             }
-                            resp = await self._ensure_http().post(url, json=payload)
+                            resp = await self._ensure_http().post(url, headers=headers, json=payload)
                             if 200 <= resp.status_code < 300:
                                 parsed = resp.json()
                                 cands = parsed.get("candidates") or []
@@ -511,7 +536,7 @@ class AsyncVoiceLLMRouter:
                         break
                     except Exception as exc:
                         code = getattr(exc, "status_code", 0) or 0
-                        err_text = str(exc)
+                        err_text = _redact_secrets(str(exc))
                         logger.warning(f"⚠️ [{pid} VOICE] '{model_id}' failed ({code}): {err_text[:120]}")
                         if self._is_billing_error(code, err_text):
                             self.billing_dead_keys.add(f"{pid}::{key}")
@@ -589,7 +614,7 @@ class VoiceBrain:
                         timeout=DB_TIMEOUT_SEC,
                     )
                 except Exception as db_err:
-                    logger.warning(f"⚠️ Voice call summary DB save skipped: {db_err}")
+                    logger.warning(f"⚠️ Voice call summary DB save skipped: {_redact_secrets(str(db_err))}")
 
             return {
                 "source": "VOICE_BRAIN",
@@ -672,7 +697,7 @@ class VoiceBrain:
             }
 
         except Exception as e:
-            logger.error(f"❌ Voice Brain Error: {str(e)}")
+            logger.error(f"❌ Voice Brain Error: {_redact_secrets(str(e))}")
             return {
                 "source": "VOICE_BRAIN",
                 "trace_id": message.trace_id,
