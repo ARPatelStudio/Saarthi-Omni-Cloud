@@ -1,5 +1,5 @@
 # ==============================================================================
-# 🧠⚡ UNIVERSAL SELF-HEALING ASYNC AGI BRAIN (Mark 53.2 — 30 Nov 2026)
+# 🧠⚡ UNIVERSAL SELF-HEALING ASYNC AGI BRAIN (Mark 53.2 — 01 Dec 2026)
 # Developed By: AR PATEL STUDIO & ARK PATEL STUDIO (Amit Patel — India)
 #
 # 🛡️ ZERO-DELETION PRODUCTION UPGRADE:
@@ -14,7 +14,9 @@
 #    Rotation, 402 Billing Skip, 503 Overload Quarantine, and `:batch` Filtering:
 #    Groq (`openai/gpt-oss-120b` / `qwen/qwen3.8-27b`) -> Gemini (`3.8`/`3.6`/`2.5-flash`) ->
 #    DeepSeek (`deepseek-flash` / `deepseek-v4-pro`) -> OpenRouter -> OpenAI (`gpt-6.2-sol`).
-# 4. Fault-isolated Neon DB calls (4.0s timeout) so slow DB queries never drop replies.
+# 4. Security & Log Hygiene: Official `x-goog-api-key` Header Auth for Gemini (zero
+#    URL key exposure), silenced `httpx`/`httpcore` INFO logs, & `_redact_secrets()`.
+# 5. Fault-isolated Neon DB calls (4.0s timeout) so slow DB queries never drop replies.
 # ==============================================================================
 
 import os
@@ -37,8 +39,21 @@ from brains.memory.memory_brain import memory_brain  # 🚀 NAYA IMPORT (Memory 
 
 logger = logging.getLogger("AGI_Brain")
 
+# Defensive logger hygiene in case module is imported standalone
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
 LLM_TIMEOUT_SEC = 20.0
 DB_CONTEXT_TIMEOUT_SEC = 4.0
+
+
+def _redact_secrets(text: str) -> str:
+    """Masks accidental query keys, Bearer tokens, header keys, or Postgres URIs before logging."""
+    cleaned = re.sub(r"([?&](?:key|api_key|token)=)[^&\s'\"]+", r"\1***", str(text or ""), flags=re.IGNORECASE)
+    cleaned = re.sub(r"(Bearer\s+)[A-Za-z0-9._\-]+", r"\1***", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(x-goog-api-key['\":\s=]+)[A-Za-z0-9._\-]+", r"\1***", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"://([^:/\s]+):([^@/\s]+)@", r"://\1:***@", cleaned)
+    return cleaned
 
 
 class AsyncAGIOrchestrator:
@@ -98,7 +113,7 @@ class AsyncAGIOrchestrator:
             "env_keys": ("GEMINI_API_KEYS", "GEMINI_API_KEY", "GOOGLE_API_KEY"),
             "chat_url": "https://generativelanguage.googleapis.com/v1beta/models",
             "discovery_url": "https://generativelanguage.googleapis.com/v1beta/models",
-            "auth_type": "GEMINI_QUERY",
+            "auth_type": "GEMINI_HEADER",
             "default_models": [
                 "gemini-3.8-flash",
                 "gemini-3.6-flash",
@@ -183,6 +198,10 @@ class AsyncAGIOrchestrator:
             except Exception:
                 self.http_client = httpx.AsyncClient(timeout=httpx.Timeout(LLM_TIMEOUT_SEC, connect=8.0))
         return self.http_client
+
+    async def close(self):
+        if self.http_client is not None and not self.http_client.is_closed:
+            await self.http_client.aclose()
 
     def get_usable_keys(self, pid: str) -> List[str]:
         return [k for k in self.api_keys.get(pid, []) if f"{pid}::{k}" not in self.billing_dead_keys]
@@ -327,8 +346,8 @@ class AsyncAGIOrchestrator:
 
         url = spec["discovery_url"]
         headers: Dict[str, str] = {}
-        if spec["auth_type"] == "GEMINI_QUERY":
-            url = f"{url}?key={key}"
+        if spec["auth_type"] in ("GEMINI_HEADER", "GEMINI_QUERY"):
+            headers["x-goog-api-key"] = key
         elif key:
             headers["Authorization"] = f"Bearer {key}"
 
@@ -337,7 +356,8 @@ class AsyncAGIOrchestrator:
             if resp.status_code < 200 or resp.status_code >= 300:
                 return 0
             parsed = resp.json()
-        except Exception:
+        except Exception as exc:
+            logger.debug(f"Live model sync skipped for {pid}: {_redact_secrets(str(exc))}")
             return 0
 
         discovered: List[str] = []
@@ -461,15 +481,19 @@ class AsyncAGIOrchestrator:
                                 return txt, pid, model_id
                             break
 
-                        # 2. Google Gemini Async REST Path
+                        # 2. Google Gemini Async REST Path (Official x-goog-api-key Header)
                         if pid == "GEMINI":
-                            url = f"{spec['chat_url']}/{model_id}:generateContent?key={key}"
+                            url = f"{spec['chat_url']}/{model_id}:generateContent"
+                            headers = {
+                                "x-goog-api-key": key,
+                                "Content-Type": "application/json",
+                            }
                             payload = {
                                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
                                 "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
                             }
-                            resp = await self._ensure_http().post(url, json=payload)
+                            resp = await self._ensure_http().post(url, headers=headers, json=payload)
                             if 200 <= resp.status_code < 300:
                                 parsed = resp.json()
                                 cands = parsed.get("candidates") or []
@@ -519,7 +543,7 @@ class AsyncAGIOrchestrator:
                         break
                     except Exception as exc:
                         code = getattr(exc, "status_code", 0) or 0
-                        err_text = str(exc)
+                        err_text = _redact_secrets(str(exc))
                         logger.warning(f"⚠️ [{pid}] Model '{model_id}' failed ({code}): {err_text[:130]}")
                         if self._is_billing_error(code, err_text):
                             self.billing_dead_keys.add(f"{pid}::{key}")
@@ -577,7 +601,7 @@ class AGIBrain:
             if db_ctx:
                 long_term_history = str(db_ctx)
         except Exception as db_read_err:
-            logger.warning(f"⚠️ Neon DB context fetch skipped for '{sender_name}': {db_read_err}")
+            logger.warning(f"⚠️ Neon DB context fetch skipped for '{sender_name}': {_redact_secrets(str(db_read_err))}")
 
         system_prompt = f"""
         Tum Jarvis ho, Amit Patel (AR PATEL STUDIO) ke advanced AI Assistant.
@@ -631,7 +655,7 @@ class AGIBrain:
                     timeout=DB_CONTEXT_TIMEOUT_SEC,
                 )
             except Exception as db_save_err:
-                logger.warning(f"⚠️ Neon DB interaction save skipped: {db_save_err}")
+                logger.warning(f"⚠️ Neon DB interaction save skipped: {_redact_secrets(str(db_save_err))}")
 
             return {
                 "source": "AGI_BRAIN",
@@ -643,7 +667,7 @@ class AGIBrain:
             }
 
         except Exception as e:
-            logger.error(f"❌ AGI LLM Error: {str(e)}")
+            logger.error(f"❌ AGI LLM Error: {_redact_secrets(str(e))}")
             # Intelligent Fallback if API fails
             fallback_text = f"Hello {sender_name}, Amit abhi thode busy hain. Main Jarvis hoon, aapka message un tak pahunch jayega."
             return {
